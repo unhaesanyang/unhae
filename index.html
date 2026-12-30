@@ -46,6 +46,25 @@ input{flex:1;min-width:160px}
 .mt text{paint-order:stroke;stroke:#fff;stroke-width:3px;fill:var(--ink);font-weight:600}
 .mt text.ico{stroke:none}
 footer{margin-top:24px}
+#map{touch-action:pan-x pan-y}
+/* 모바일 */
+@media (max-width:640px){
+  main{padding:14px 12px 32px}
+  h1{font-size:21px}
+  #week{grid-template-columns:repeat(7,68px);gap:6px}
+  #top{grid-template-columns:repeat(5,42%);scroll-snap-type:x mandatory}
+  .card{scroll-snap-align:start;padding:12px 8px}
+  .pct{font-size:28px}
+  .best{font-size:12px}
+  input,select{font-size:16px}
+  .tools input{flex:1 0 100%}
+  .tools select{flex:1}
+  .tools button{min-height:44px;min-width:44px}
+  #map{height:min(70vh,460px)}
+  dialog{width:100%;max-width:100%;margin:auto 0 0;border-radius:18px 18px 0 0;padding:16px}
+  .facts{gap:6px}
+  .close{min-height:40px}
+}
 </style>
 </head>
 <body>
@@ -195,6 +214,19 @@ $('map').addEventListener('wheel', e => {
   setZoom(zoom * (e.deltaY < 0 ? 1.25 : 0.8), e.clientX - r.left, e.clientY - r.top);
 }, {passive: false});
 
+// 두 손가락으로 확대·축소
+let pinch = 0;
+const gap = t => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+$('map').addEventListener('touchstart', e => { if (e.touches.length === 2) pinch = gap(e.touches); }, {passive: true});
+$('map').addEventListener('touchmove', e => {
+  if (e.touches.length !== 2 || !pinch) return;
+  e.preventDefault();
+  const d = gap(e.touches), r = $('map').getBoundingClientRect();
+  if (Math.abs(d - pinch) < 8) return;
+  setZoom(zoom * d / pinch, (e.touches[0].clientX + e.touches[1].clientX) / 2 - r.left, (e.touches[0].clientY + e.touches[1].clientY) / 2 - r.top);
+  pinch = d;
+}, {passive: false});
+
 // 마우스로 끌어서 이동
 let drag = null, dragged = false;
 $('map').addEventListener('pointerdown', e => {
@@ -260,7 +292,8 @@ for (const id of ['top', 'map']) {
 }
 $('map').addEventListener('keydown', e => { const t = e.target.closest('[data-i]'); if (t && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openDetail(+t.dataset.i); } });
 $('detail').addEventListener('click', e => { if (e.target === $('detail') || e.target.closest('.close')) $('detail').close(); });
-addEventListener('resize', renderMap);
+let lastWidth = innerWidth;
+addEventListener('resize', () => { if (innerWidth !== lastWidth) { lastWidth = innerWidth; renderMap(); } });
 load();
 setInterval(() => {
   const today = kstDate(new Date());
