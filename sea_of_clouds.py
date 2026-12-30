@@ -4,6 +4,7 @@
 """
 import io
 import json
+import math
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,12 +15,15 @@ import requests
 BASE_DIR = Path(__file__).resolve().parent
 CSV_PATH = BASE_DIR / "mountains_100.csv"
 SHEET_URL_PATH = BASE_DIR / "sheet_url.txt"
-CACHE_PATH = BASE_DIR / "openmeteo_cache.json"
+CACHE_PATH = BASE_DIR / "openmeteo_cache_v2.json"
 OUTPUT_PATH = BASE_DIR / "sea_of_clouds_result.json"
 API_URL = "https://api.open-meteo.com/v1/forecast"
 CACHE_TTL_SECONDS = int(2.5 * 3600)  # 3시간 주기 실행보다 짧게
 KST = timezone(timedelta(hours=9))
 DAWN_HOURS = range(4, 9)
+HORIZON_KM = (50, 150)  # 해 뜨는 방향으로 하늘을 확인하는 거리
+LEVELS = [(110, "relative_humidity_1000hPa"), (760, "relative_humidity_925hPa"),
+          (1460, "relative_humidity_850hPa"), (3010, "relative_humidity_700hPa")]
 FIELDS = ["temperature_2m", "dew_point_2m", "relative_humidity_2m", "wind_speed_10m",
           "cloud_cover_low", "cloud_cover_mid", "cloud_cover_high", "precipitation"]
 
@@ -28,9 +32,25 @@ def to_int(val) -> int:
     return int(float(str(val).replace(",", "").strip()))
 
 
+def sunrise_points(lat: float, lon: float) -> list[tuple[float, float]]:
+    """산 위치와, 해 뜨는 방향의 먼 지점들."""
+    day = datetime.now(KST).timetuple().tm_yday
+    decl = math.radians(23.44) * math.sin(2 * math.pi * (day - 81) / 365)
+    azimuth = math.acos(math.sin(decl) / math.cos(math.radians(lat)))  # 북쪽 기준 시계방향
+    points = [(lat, lon)]
+    for km in HORIZON_KM:
+        points.append((round(lat + km * math.cos(azimuth) / 111, 4),
+                       round(lon + km * math.sin(azimuth) / (111 * math.cos(math.radians(lat))), 4)))
+    return points
+
+
 def fetch_forecast(lat: float, lon: float) -> dict:
+    points = sunrise_points(lat, lon)
     params = {
-        "latitude": lat, "longitude": lon, "hourly": ",".join(FIELDS),
+        "latitude": ",".join(str(a) for a, _ in points),
+        "longitude": ",".join(str(b) for _, b in points),
+        "hourly": ",".join(FIELDS + [name for _, name in LEVELS]),
+        "daily": "sunrise",
         "wind_speed_unit": "ms", "timezone": "Asia/Seoul", "forecast_days": 7,
     }
     last_error = ""
@@ -39,11 +59,67 @@ def fetch_forecast(lat: float, lon: float) -> dict:
             resp = requests.get(API_URL, params=params, timeout=30)
             if resp.status_code != 200:
                 raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
-            return resp.json()["hourly"]
-        except (requests.RequestException, RuntimeError, ValueError, KeyError) as e:
+            here, *east = resp.json()
+            return {"hourly": here["hourly"], "sunrise": here["daily"]["sunrise"],
+                    "east": [e["hourly"] for e in east]}
+        except (requests.RequestException, RuntimeError, ValueError, KeyError, TypeError) as e:
             last_error = str(e)
             time.sleep(2 * (attempt + 1))
     raise RuntimeError(last_error)
+
+
+def summit_humidity(hourly: dict, i: int, elevation: int) -> float | None:
+    """기압면 습도를 정상 높이에 맞춰 보간합니다."""
+    known = [(h, hourly[n][i]) for h, n in LEVELS
+             if n in hourly and hourly[n][i] is not None]
+    if not known:
+        return None
+    if elevation <= known[0][0]:
+        return known[0][1]
+    for (h0, v0), (h1, v1) in zip(known, known[1:]):
+        if elevation <= h1:
+            return v0 + (v1 - v0) * (elevation - h0) / (h1 - h0)
+    return known[-1][1]
+
+
+def sunrise_info(fc: dict, stamp: str, elevation: int) -> dict | None:
+    """일출 지수(0~100). 정상이 구름 속인지와 해 뜨는 방향의 구름을 봅니다."""
+    hourly = fc["hourly"]
+    moment = datetime.fromisoformat(stamp)
+    key = (moment + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:00")
+    if key not in hourly["time"]:
+        return None
+    i = hourly["time"].index(key)
+    skies = []
+    for e in fc["east"]:
+        low, mid, high = (e[f][i] for f in ("cloud_cover_low", "cloud_cover_mid", "cloud_cover_high"))
+        if None not in (low, mid, high):
+            skies.append(min(100, 0.6 * low + 0.4 * mid + 0.15 * high))
+    rain = hourly["precipitation"][i]
+    mid, high = hourly["cloud_cover_mid"][i], hourly["cloud_cover_high"][i]
+    if not skies or None in (rain, mid, high):
+        return None
+    horizon = sum(skies) / len(skies)
+    humidity = summit_humidity(hourly, i, elevation)
+    score = 100 - 0.7 * horizon - 0.15 * mid - 0.05 * high
+    reasons = []
+    if rain >= 0.1:
+        score -= 50
+        reasons.append("비·눈 예보")
+    if humidity is not None and humidity >= 97:
+        score = min(score, 10)
+        reasons.append("정상이 구름 속일 가능성(곰탕)")
+    elif humidity is not None and humidity >= 92:
+        score -= 30
+        reasons.append("정상 부근이 흐릴 수 있음")
+    if horizon >= 50:
+        reasons.append("해 뜨는 방향에 구름 많음")
+    score = int(max(0, min(100, round(score))))
+    grade = "잘 보임" if score >= 70 else "애매" if score >= 40 else "어려움"
+    return {"time": stamp[11:16], "score": score, "grade": grade,
+            "reason": ", ".join(reasons) or "큰 방해 요소 없음",
+            "horizon_cloud": round(horizon),
+            "summit_rh": None if humidity is None else round(humidity)}
 
 
 def calc_probability(spread: float, rh: float, wind: float, low: float, mid: float,
@@ -66,7 +142,9 @@ def grade_of(p: int) -> str:
     return "최상" if p >= 80 else "좋음" if p >= 60 else "보통" if p >= 40 else "낮음"
 
 
-def build_weekly(hourly: dict, elevation: int, view_type: str) -> list[dict]:
+def build_weekly(fc: dict, elevation: int, view_type: str) -> list[dict]:
+    hourly = fc.get("hourly", {})
+    sunrises = {s[:10]: s for s in fc.get("sunrise", [])}
     cutoff = datetime.now(KST) - timedelta(hours=1)
     by_date: dict = {}
     for i, stamp in enumerate(hourly.get("time", [])):
@@ -90,7 +168,9 @@ def build_weekly(hourly: dict, elevation: int, view_type: str) -> list[dict]:
     for date, slots in sorted(by_date.items()):
         best = max(slots, key=lambda s: s["probability"])
         days.append({"date": date, "probability": best["probability"], "grade": best["grade"],
-                     "best_time": best["time"], "slots": slots})
+                     "best_time": best["time"], "slots": slots,
+                     "sunrise": sunrise_info(fc, sunrises[date], elevation)
+                     if date in sunrises else None})
     return days
 
 
@@ -153,7 +233,7 @@ def run_pipeline() -> None:
         key = f"{lat},{lon}"
         if time.time() - cache.get(key, {}).get("saved", 0) >= CACHE_TTL_SECONDS:
             try:
-                cache[key] = {"saved": time.time(), "hourly": fetch_forecast(lat, lon)}
+                cache[key] = {"saved": time.time(), "fc": fetch_forecast(lat, lon)}
                 print(f"  수신 {cid}")
                 time.sleep(0.2)
             except RuntimeError as e:
@@ -162,7 +242,7 @@ def run_pipeline() -> None:
                 if not forecasts and len(failed) >= 3:
                     raise SystemExit("처음 3번 모두 실패해서 중단합니다. 인터넷 연결을 확인하세요.")
                 continue
-        forecasts[cid] = cache[key]["hourly"]
+        forecasts[cid] = cache[key]["fc"]
 
     if not forecasts:
         raise SystemExit("받은 예보가 없어 기존 결과 파일을 그대로 둡니다.")
