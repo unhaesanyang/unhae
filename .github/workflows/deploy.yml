@@ -1,0 +1,44 @@
+name: update-and-deploy
+
+on:
+  schedule:
+    - cron: "17 */3 * * *"   # 3시간마다
+  workflow_dispatch:         # Actions 탭에서 수동 실행
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install pandas requests
+      - name: 예보 갱신
+        env:
+          SHEET_CSV_URL: ${{ secrets.SHEET_CSV_URL }}
+        run: |
+          if [ -n "$SHEET_CSV_URL" ]; then printf '%s' "$SHEET_CSV_URL" > sheet_url.txt; fi
+          python sea_of_clouds.py
+          mkdir _site
+          cp index.html sea_of_clouds_result.json _site/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4
