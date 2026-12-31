@@ -69,18 +69,20 @@ footer{margin-top:24px}
 .modes button{flex:1;font:inherit;padding:9px 4px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);cursor:pointer}
 .modes button[aria-pressed=true]{background:var(--sky);border-color:var(--sky);color:#fff;font-weight:700}
 .sunbox{background:#fff7ed;border-radius:12px;padding:10px 12px;margin:12px 0}
-#top.list{grid-template-columns:1fr;gap:8px;overflow:visible;scroll-snap-type:none}
-#top.list .card{display:flex;align-items:center;gap:10px;text-align:left;padding:10px 14px}
-#top.list .rank{flex:none;margin:0}
-#top.list .who{flex:1;min-width:0}
-#top.list .best{text-align:right}
-#top.list .pct{flex:none;font-size:24px;min-width:58px;text-align:right}
 #pickMountain{max-width:240px}
 @media (max-width:640px){
   #pickMountain{max-width:none;flex:1 0 100%}
-  #top.list .card{gap:8px;padding:10px}
-  #top.list .name{font-size:15px}
+  #regions{grid-template-columns:repeat(3,1fr)}
 }
+[hidden]{display:none!important}
+#regions{display:grid;grid-template-columns:repeat(6,1fr);gap:8px}
+#regions button{font:inherit;padding:12px 4px;border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--ink);font-weight:700;cursor:pointer}
+#regions button[aria-expanded=true]{border-color:var(--sky);background:var(--soft);color:var(--sky)}
+#regionList{margin-top:8px;max-height:420px;overflow-y:auto;background:var(--card);border:1px solid var(--line);border-radius:12px}
+#regionList button{display:flex;align-items:center;gap:10px;width:100%;padding:10px 14px;border:0;border-bottom:1px solid var(--line);background:none;font:inherit;color:inherit;text-align:left;cursor:pointer}
+#regionList .no{min-width:28px;color:var(--sub);font-size:13px}
+#regionList .who{flex:1;min-width:0}
+#regionList b{color:var(--sky);font-size:17px}
 </style>
 </head>
 <body>
@@ -97,11 +99,15 @@ footer{margin-top:24px}
 
   <h2 id="topTitle">TOP 5</h2>
   <div id="top"></div>
+  <div id="byRegion" hidden>
+    <div id="regions"></div>
+    <div id="regionList" hidden></div>
+  </div>
 
   <h2 id="allTitle">전체 산 지도</h2>
   <div class="tools">
     <input id="q" type="search" placeholder="산 이름 검색" aria-label="산 이름 검색">
-    <select id="pickMountain" aria-label="전체 산 목록"><option value="">전체 산 (ㄱㄴㄷ순)</option></select>
+    <select id="pickMountain" aria-label="전체 산 목록"><option value="">전체 산 (오름차순)</option></select>
     <select id="region" aria-label="권역"><option value="">전체 권역</option></select>
     <button type="button" id="zoomOut" aria-label="축소">－</button>
     <button type="button" id="zoomIn" aria-label="확대">＋</button>
@@ -279,21 +285,37 @@ addEventListener('pointermove', e => {
 });
 addEventListener('pointerup', () => drag = null);
 
+const REGION_ORDER = ['수도권', '강원', '충청', '전라', '경상', '제주'];
+let openRegion = '';
+function renderRegions() {
+  const found = [...new Set(mountains.flatMap(m => splitRegions(m.region)))];
+  const names = [...REGION_ORDER.filter(r => found.includes(r)), ...found.filter(r => !REGION_ORDER.includes(r)).sort()];
+  $('regions').innerHTML = names.map(r => `<button type="button" data-region="${esc(r)}" aria-expanded="${r === openRegion}">${esc(r)} ${r === openRegion ? '▲' : '▼'}</button>`).join('');
+  const rows = names.includes(openRegion) ? ranked(selected).filter(m => splitRegions(m.region).includes(openRegion)) : [];
+  $('regionList').hidden = !names.includes(openRegion);
+  $('regionList').innerHTML = rows.map((m, n) => `<button type="button" data-i="${mountains.indexOf(m)}"><span class="no">${n + 1}</span><span class="who">${esc(m.name)}${m.elev ? ` <span class="sub">${m.elev.toLocaleString()}m</span>` : ''}</span><b>${unit(score(m, selected))}</b></button>`).join('') || '<p class="sub" style="padding:0 14px">이 날짜의 일출 예보가 없습니다.</p>';
+}
+
 function render() {
   $('week').innerHTML = days.map((iso, i) => {
     const l = dayLabel(iso, i), first = ranked(iso)[0];
+    if (mode === 'sun') {
+      const good = ranked(iso).filter(m => score(m, iso) >= 70).length;
+      return `<button class="day" data-date="${iso}" aria-pressed="${iso === selected}"><span class="sub">${l.top}<br>${l.date}</span><b>${first ? good + '곳' : '–'}</b><span class="sub">${first ? '잘 보임' : '예보 없음'}</span></button>`;
+    }
     return `<button class="day" data-date="${iso}" aria-pressed="${iso === selected}"><span class="sub">${l.top}<br>${l.date}</span><b>${!first ? '–' : mode === 'both' ? level(score(first, iso)) : unit(score(first, iso))}</b><span class="sub">${!first ? '예보 없음' : mode === 'both' ? '' : '최고'}</span></button>`;
   }).join('');
 
   const i = days.indexOf(selected), l = dayLabel(selected, i);
-  $('topTitle').textContent = `${l.date}(${l.wd}) ${MODE_NAME[mode]} TOP ${mode === 'sun' ? 10 : 5}`;
-  $('top').classList.toggle('list', mode === 'sun');
-  $('top').innerHTML = ranked(selected).slice(0, mode === 'sun' ? 10 : 5).map((m, n) => {
+  $('topTitle').textContent = `${l.date}(${l.wd}) ${mode === 'sun' ? '권역별 일출 지수' : MODE_NAME[mode] + ' TOP 5'}`;
+  $('top').hidden = mode === 'sun';
+  $('byRegion').hidden = mode !== 'sun';
+  renderRegions();
+  $('top').innerHTML = ranked(selected).slice(0, 5).map((m, n) => {
     const d = m.days[selected], best = bestSlot(d.slots), sun = d.sun;
     const other = mode === 'sea' ? (sun ? `일출 ${esc(sun.time)} · ${esc(sun.grade)}` : '')
       : mode === 'sun' ? (sun ? `일출 ${esc(sun.time)} · ${esc(sun.grade)}<br>운해 ${Math.round(d.p)}%` : '')
       : `운해 ${Math.round(d.p)}% · 일출 ${sun.score}점<br>일출 ${esc(sun.time)}`;
-    if (mode === 'sun') return `<button type="button" class="card" data-i="${mountains.indexOf(m)}"><span class="rank">${n + 1}</span><span class="who"><span class="name">${esc(m.name)}</span><span class="sub">${esc(m.region)}${m.elev ? ' · ' + m.elev.toLocaleString() + 'm' : ''}</span></span><span class="best">${other}</span><span class="pct">${unit(score(m, selected))}</span></button>`;
     return `<button type="button" class="card" data-i="${mountains.indexOf(m)}"><span class="rank">${n + 1}</span><span class="name">${esc(m.name)}</span><span class="sub">${esc(m.region)}${m.elev ? ' · ' + m.elev.toLocaleString() + 'm' : ''}</span>${mode === 'both' ? '' : `<span class="pct">${unit(score(m, selected))}</span>`}${mode === 'sea' && best ? `<span class="best">가장 높은 시간 <strong>${esc(best.time)}</strong></span>` : ''}<span class="best">${other}</span></button>`;
   }).join('') || `<p class="sub">이 날짜의 ${MODE_NAME[mode]} 예보가 없습니다.</p>`;
   renderMap();
@@ -322,9 +344,9 @@ async function load() {
   const regions = [...new Set(mountains.flatMap(m => splitRegions(m.region)))].sort();
   $('region').innerHTML = '<option value="">전체 권역</option>' + regions.map(r => `<option>${esc(r)}</option>`).join('');
   $('region').value = current;
-  $('pickMountain').innerHTML = '<option value="">전체 산 (ㄱㄴㄷ순)</option>' + mountains.map((m, i) => ({m, i}))
+  $('pickMountain').innerHTML = '<option value="">전체 산 (오름차순)</option>' + mountains.map((m, i) => ({m, i}))
     .sort((a, b) => a.m.name.localeCompare(b.m.name, 'ko'))
-    .map(o => `<option value="${o.i}">${esc(o.m.name)} (${esc(o.m.region)})</option>`).join('');
+    .map(o => `<option value="${o.i}">${esc(o.m.name)}</option>`).join('');
   render();
 }
 
@@ -345,7 +367,14 @@ $('q').addEventListener('input', renderMap);
 $('region').addEventListener('change', renderMap);
 $('zoomIn').addEventListener('click', () => setZoom(zoom * 1.6));
 $('zoomOut').addEventListener('click', () => setZoom(zoom / 1.6));
-for (const id of ['top', 'map']) {
+$('regions').addEventListener('click', e => {
+  const b = e.target.closest('[data-region]');
+  if (!b) return;
+  openRegion = openRegion === b.dataset.region ? '' : b.dataset.region;
+  renderRegions();
+  $('regionList').scrollTop = 0;
+});
+for (const id of ['top', 'map', 'regionList']) {
   $(id).addEventListener('click', e => { if (id === 'map' && dragged) return; const t = e.target.closest('[data-i]'); if (t) openDetail(+t.dataset.i); });
 }
 $('map').addEventListener('keydown', e => { const t = e.target.closest('[data-i]'); if (t && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openDetail(+t.dataset.i); } });
