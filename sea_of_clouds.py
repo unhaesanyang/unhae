@@ -15,12 +15,13 @@ import requests
 BASE_DIR = Path(__file__).resolve().parent
 CSV_PATH = BASE_DIR / "mountains_100.csv"
 SHEET_URL_PATH = BASE_DIR / "sheet_url.txt"
-CACHE_PATH = BASE_DIR / "openmeteo_cache_v2.json"
+CACHE_PATH = BASE_DIR / "openmeteo_cache_v3.json"
 OUTPUT_PATH = BASE_DIR / "sea_of_clouds_result.json"
 API_URL = "https://api.open-meteo.com/v1/forecast"
 CACHE_TTL_SECONDS = int(2.5 * 3600)  # 3시간 주기 실행보다 짧게
 KST = timezone(timedelta(hours=9))
 DAWN_HOURS = range(4, 9)
+GROUP_KM = 10  # 이 거리 안의 산끼리만 같은 예보를 씁니다
 HORIZON_KM = (50, 150)  # 해 뜨는 방향으로 하늘을 확인하는 거리
 LEVELS = [(110, "relative_humidity_1000hPa"), (760, "relative_humidity_925hPa"),
           (1460, "relative_humidity_850hPa"), (3010, "relative_humidity_700hPa")]
@@ -50,17 +51,20 @@ def fetch_forecast(lat: float, lon: float) -> dict:
         "latitude": ",".join(str(a) for a, _ in points),
         "longitude": ",".join(str(b) for _, b in points),
         "hourly": ",".join(FIELDS + [name for _, name in LEVELS]),
-        "daily": "sunrise",
+        "daily": "sunrise,sunset",
         "wind_speed_unit": "ms", "timezone": "Asia/Seoul", "forecast_days": 7,
     }
     last_error = ""
     for attempt in range(3):
         try:
             resp = requests.get(API_URL, params=params, timeout=30)
+            if resp.status_code == 429:  # 호출 제한
+                time.sleep(60)
             if resp.status_code != 200:
                 raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
             here, *east = resp.json()
             return {"hourly": here["hourly"], "sunrise": here["daily"]["sunrise"],
+                    "sunset": here["daily"]["sunset"],
                     "east": [e["hourly"] for e in east]}
         except (requests.RequestException, RuntimeError, ValueError, KeyError, TypeError) as e:
             last_error = str(e)
@@ -145,6 +149,7 @@ def grade_of(p: int) -> str:
 def build_weekly(fc: dict, elevation: int, view_type: str) -> list[dict]:
     hourly = fc.get("hourly", {})
     sunrises = {s[:10]: s for s in fc.get("sunrise", [])}
+    sunsets = {s[:10]: s[11:16] for s in fc.get("sunset", [])}
     cutoff = datetime.now(KST) - timedelta(hours=1)
     by_date: dict = {}
     for i, stamp in enumerate(hourly.get("time", [])):
@@ -169,6 +174,7 @@ def build_weekly(fc: dict, elevation: int, view_type: str) -> list[dict]:
         best = max(slots, key=lambda s: s["probability"])
         days.append({"date": date, "probability": best["probability"], "grade": best["grade"],
                      "best_time": best["time"], "slots": slots,
+                     "sunset": sunsets.get(date),
                      "sunrise": sunrise_info(fc, sunrises[date], elevation)
                      if date in sunrises else None})
     return days
@@ -219,6 +225,21 @@ def load_mountains() -> pd.DataFrame:
     return df
 
 
+def group_by_distance(df: pd.DataFrame) -> list[tuple[float, float]]:
+    """행마다 예보를 받을 대표 좌표를 정합니다. cluster_id는 거리가 먼 산이 섞일 수 있어 쓰지 않습니다."""
+    centers: list = []
+    keys: list = []
+    for lat, lon in zip(df["lat"], df["lon"]):
+        for a, b in centers:
+            if math.hypot((lat - a) * 111, (lon - b) * 111 * math.cos(math.radians(a))) <= GROUP_KM:
+                keys.append((a, b))
+                break
+        else:
+            centers.append((round(float(lat), 4), round(float(lon), 4)))
+            keys.append(centers[-1])
+    return keys
+
+
 def run_pipeline() -> None:
     sync_sheet()
     df = load_mountains()
@@ -226,30 +247,29 @@ def run_pipeline() -> None:
     forecasts: dict = {}
     failed: list = []
 
-    for cluster_id, group in df.groupby("cluster_id"):
-        cid = str(cluster_id).strip()
-        rep = group.iloc[0]
-        lat, lon = round(float(rep["lat"]), 4), round(float(rep["lon"]), 4)
+    point_of = group_by_distance(df)
+    points = list(dict.fromkeys(point_of))
+    for n, (lat, lon) in enumerate(points, 1):
         key = f"{lat},{lon}"
         if time.time() - cache.get(key, {}).get("saved", 0) >= CACHE_TTL_SECONDS:
             try:
                 cache[key] = {"saved": time.time(), "fc": fetch_forecast(lat, lon)}
-                print(f"  수신 {cid}")
-                time.sleep(0.2)
+                print(f"  수신 {n}/{len(points)}", flush=True)
+                time.sleep(0.6)  # 분당 호출 제한 여유
             except RuntimeError as e:
-                print(f"  실패 {cid}: {e}")
-                failed.append(cid)
+                print(f"  실패 {key}: {e}")
+                failed.append(key)
                 if not forecasts and len(failed) >= 3:
                     raise SystemExit("처음 3번 모두 실패해서 중단합니다. 인터넷 연결을 확인하세요.")
                 continue
-        forecasts[cid] = cache[key]["fc"]
+        forecasts[(lat, lon)] = cache[key]["fc"]
 
     if not forecasts:
         raise SystemExit("받은 예보가 없어 기존 결과 파일을 그대로 둡니다.")
     CACHE_PATH.write_text(json.dumps(cache), encoding="utf-8")
 
     mountains = []
-    for _, row in df.iterrows():
+    for (_, row), point in zip(df.iterrows(), point_of):
         cid = str(row["cluster_id"]).strip()
         elevation = to_int(row["elevation_m"])
         mountains.append({
@@ -260,7 +280,7 @@ def run_pipeline() -> None:
             "lat": float(row["lat"]),
             "lon": float(row["lon"]),
             "cluster_id": cid,
-            "weekly": build_weekly(forecasts.get(cid, {}), elevation,
+            "weekly": build_weekly(forecasts.get(point, {}), elevation,
                                    str(row["view_type"]).strip()),
         })
 
@@ -273,7 +293,7 @@ def run_pipeline() -> None:
     OUTPUT_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     if failed:
-        print(f"※ 예보를 받지 못한 묶음: {', '.join(failed)}")
+        print(f"※ 예보를 받지 못한 지점: {', '.join(failed)}")
     print(f"총 {len(mountains)}개 산 저장 완료 → {OUTPUT_PATH.name}")
 
 
